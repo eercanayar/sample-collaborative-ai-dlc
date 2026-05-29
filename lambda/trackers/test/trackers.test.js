@@ -16,7 +16,11 @@ import {
   PutParameterCommand,
   DeleteParameterCommand,
 } from '@aws-sdk/client-ssm';
-import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
+import {
+  SecretsManagerClient,
+  GetSecretValueCommand,
+  PutSecretValueCommand,
+} from '@aws-sdk/client-secrets-manager';
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
 const ssmMock = mockClient(SSMClient);
@@ -30,6 +34,7 @@ const PARAM_NAME = '/aidlc/dev/git-token/user-1';
 const JIRA_PARAM_NAME = '/aidlc/dev/jira-token/user-1';
 const TOKEN = 'gho_testtoken';
 const JIRA_OAUTH_SECRET_NAME = 'jira-oauth-secret';
+const GITHUB_OAUTH_SECRET_NAME = 'github-oauth-secret';
 const JIRA_CLIENT_ID = 'jira-cid';
 const JIRA_CLIENT_SECRET = 'jira-cs';
 const JIRA_REDIRECT_URI = 'https://example.com/trackers/callback/jira-cloud';
@@ -48,6 +53,7 @@ beforeAll(async () => {
   vi.stubEnv('TRACKER_CONNECTIONS_TABLE', TRACKER_TABLE);
   vi.stubEnv('CORS_ALLOWED_ORIGINS', 'https://example.com');
   vi.stubEnv('JIRA_OAUTH_SECRET_NAME', JIRA_OAUTH_SECRET_NAME);
+  vi.stubEnv('GITHUB_OAUTH_SECRET_NAME', GITHUB_OAUTH_SECRET_NAME);
   vi.stubEnv('JIRA_REDIRECT_URI', JIRA_REDIRECT_URI);
   vi.stubEnv('JIRA_TOKEN_SSM_PREFIX', 'aidlc/dev/jira-token');
   ({ handler } = await import('../index.js'));
@@ -1168,6 +1174,178 @@ describe('Jira Cloud — GET /trackers/external-projects/jira-cloud/cloud', () =
       ...claims(),
     });
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe('GET /trackers/providers — operator OAuth-config status', () => {
+  it('reports configured: true for both providers when their secrets are populated', async () => {
+    const res = await handler({
+      httpMethod: 'GET',
+      path: '/trackers/providers',
+      pathParameters: null,
+      headers: { origin: 'https://example.com' },
+      ...claims(),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    const ids = body.map((p) => p.id);
+    expect(ids).toContain('github-issues');
+    expect(ids).toContain('jira-cloud');
+    for (const p of body) {
+      expect(p.configured).toBe(true);
+    }
+  });
+
+  it('reports configured: false for a provider whose secret is missing', async () => {
+    secretsMock
+      .on(GetSecretValueCommand, { SecretId: JIRA_OAUTH_SECRET_NAME })
+      .rejects({ name: 'ResourceNotFoundException' });
+    secretsMock.on(GetSecretValueCommand, { SecretId: GITHUB_OAUTH_SECRET_NAME }).resolves({
+      SecretString: JSON.stringify({ client_id: 'g', client_secret: 's' }),
+    });
+    const res = await handler({
+      httpMethod: 'GET',
+      path: '/trackers/providers',
+      pathParameters: null,
+      headers: { origin: 'https://example.com' },
+      ...claims(),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    const jira = body.find((p) => p.id === 'jira-cloud');
+    const github = body.find((p) => p.id === 'github-issues');
+    expect(jira.configured).toBe(false);
+    expect(github.configured).toBe(true);
+  });
+
+  it('reports configured: false for malformed JSON', async () => {
+    secretsMock
+      .on(GetSecretValueCommand, { SecretId: JIRA_OAUTH_SECRET_NAME })
+      .resolves({ SecretString: 'not-json' });
+    const res = await handler({
+      httpMethod: 'GET',
+      path: '/trackers/providers',
+      pathParameters: null,
+      headers: { origin: 'https://example.com' },
+      ...claims(),
+    });
+    const jira = JSON.parse(res.body).find((p) => p.id === 'jira-cloud');
+    expect(jira.configured).toBe(false);
+  });
+
+  it('reports configured: false when client_id / client_secret keys are missing', async () => {
+    secretsMock
+      .on(GetSecretValueCommand, { SecretId: JIRA_OAUTH_SECRET_NAME })
+      .resolves({ SecretString: '{}' });
+    const res = await handler({
+      httpMethod: 'GET',
+      path: '/trackers/providers',
+      pathParameters: null,
+      headers: { origin: 'https://example.com' },
+      ...claims(),
+    });
+    const jira = JSON.parse(res.body).find((p) => p.id === 'jira-cloud');
+    expect(jira.configured).toBe(false);
+  });
+
+  it('returns 401 without a Cognito JWT', async () => {
+    const res = await handler({
+      httpMethod: 'GET',
+      path: '/trackers/providers',
+      pathParameters: null,
+      headers: { origin: 'https://example.com' },
+      requestContext: { authorizer: { claims: {} } },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe('PUT /trackers/providers/{provider}/oauth-config — admin secret writer', () => {
+  beforeEach(() => {
+    secretsMock.on(PutSecretValueCommand).resolves({});
+  });
+
+  it('writes the Jira OAuth pair to the Jira secret slot', async () => {
+    const res = await handler({
+      httpMethod: 'PUT',
+      path: '/trackers/providers/jira-cloud/oauth-config',
+      pathParameters: { provider: 'jira-cloud' },
+      headers: { origin: 'https://example.com' },
+      body: JSON.stringify({ clientId: 'jc-id', clientSecret: 'jc-secret' }),
+      ...claims(),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ success: true });
+    const calls = secretsMock.commandCalls(PutSecretValueCommand);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args[0].input.SecretId).toBe(JIRA_OAUTH_SECRET_NAME);
+    expect(JSON.parse(calls[0].args[0].input.SecretString)).toEqual({
+      client_id: 'jc-id',
+      client_secret: 'jc-secret',
+    });
+  });
+
+  it('writes the GitHub OAuth pair to the GitHub secret slot', async () => {
+    const res = await handler({
+      httpMethod: 'PUT',
+      path: '/trackers/providers/github-issues/oauth-config',
+      pathParameters: { provider: 'github-issues' },
+      headers: { origin: 'https://example.com' },
+      body: JSON.stringify({ clientId: 'gh-id', clientSecret: 'gh-secret' }),
+      ...claims(),
+    });
+    expect(res.statusCode).toBe(200);
+    const calls = secretsMock.commandCalls(PutSecretValueCommand);
+    expect(calls[0].args[0].input.SecretId).toBe(GITHUB_OAUTH_SECRET_NAME);
+  });
+
+  it('rejects an unknown provider with 400', async () => {
+    const res = await handler({
+      httpMethod: 'PUT',
+      path: '/trackers/providers/unknown-provider/oauth-config',
+      pathParameters: { provider: 'unknown-provider' },
+      headers: { origin: 'https://example.com' },
+      body: JSON.stringify({ clientId: 'a', clientSecret: 'b' }),
+      ...claims(),
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('rejects a missing clientId / clientSecret with 400', async () => {
+    const res = await handler({
+      httpMethod: 'PUT',
+      path: '/trackers/providers/jira-cloud/oauth-config',
+      pathParameters: { provider: 'jira-cloud' },
+      headers: { origin: 'https://example.com' },
+      body: JSON.stringify({ clientId: '', clientSecret: '' }),
+      ...claims(),
+    });
+    expect(res.statusCode).toBe(400);
+    expect(secretsMock.commandCalls(PutSecretValueCommand)).toHaveLength(0);
+  });
+
+  it('rejects credentials that exceed the length cap', async () => {
+    const res = await handler({
+      httpMethod: 'PUT',
+      path: '/trackers/providers/jira-cloud/oauth-config',
+      pathParameters: { provider: 'jira-cloud' },
+      headers: { origin: 'https://example.com' },
+      body: JSON.stringify({ clientId: 'x', clientSecret: 'y'.repeat(2000) }),
+      ...claims(),
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('rejects a request without a Cognito JWT', async () => {
+    const res = await handler({
+      httpMethod: 'PUT',
+      path: '/trackers/providers/jira-cloud/oauth-config',
+      pathParameters: { provider: 'jira-cloud' },
+      headers: { origin: 'https://example.com' },
+      body: JSON.stringify({ clientId: 'a', clientSecret: 'b' }),
+      requestContext: { authorizer: { claims: {} } },
+    });
+    expect(res.statusCode).toBe(401);
   });
 });
 

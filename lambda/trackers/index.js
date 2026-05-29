@@ -11,7 +11,11 @@ import {
   ScanCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { SSMClient, DeleteParameterCommand } from '@aws-sdk/client-ssm';
-import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
+import {
+  SecretsManagerClient,
+  GetSecretValueCommand,
+  PutSecretValueCommand,
+} from '@aws-sdk/client-secrets-manager';
 import { buildResponse } from '../shared/response.js';
 import { getProvider, KNOWN_PROVIDERS, ProviderError } from './providers/index.js';
 import {
@@ -62,23 +66,84 @@ const verifyEnvelope = (token, secret) => {
   return payload;
 };
 
-const getJiraOAuthCredentials = async () => {
-  const result = await secrets.send(
-    new GetSecretValueCommand({ SecretId: process.env.JIRA_OAUTH_SECRET_NAME }),
-  );
+// Per-provider OAuth-app metadata. The secret holds client_id +
+// client_secret pairs; the env var lets terraform vary the secret name
+// per environment. Shape lets us add future providers (Linear, GitLab)
+// without touching the per-route logic below.
+const PROVIDER_OAUTH_CONFIG = {
+  'jira-cloud': {
+    label: 'Jira Cloud',
+    instances: ['cloud'],
+    secretEnvVar: 'JIRA_OAUTH_SECRET_NAME',
+    callbackPath: '/trackers/callback/jira-cloud',
+  },
+  'github-issues': {
+    label: 'GitHub Issues',
+    instances: ['public'],
+    secretEnvVar: 'GITHUB_OAUTH_SECRET_NAME',
+    callbackPath: '/github/callback',
+  },
+};
+
+// Reads + validates an OAuth secret. Returns the parsed credentials on
+// success or `{configured: false, reason}` on any failure mode (missing
+// secret, malformed JSON, missing fields). Used both to actually fetch
+// credentials for an OAuth flow and to compute the boolean exposed by
+// `GET /trackers/providers`.
+const readOAuthSecret = async (envVarName) => {
+  const secretId = process.env[envVarName];
+  if (!secretId) {
+    return { configured: false, reason: 'env-var-missing' };
+  }
+  let result;
+  try {
+    result = await secrets.send(new GetSecretValueCommand({ SecretId: secretId }));
+  } catch (err) {
+    if (err.name === 'ResourceNotFoundException') {
+      return { configured: false, reason: 'secret-not-found' };
+    }
+    throw err;
+  }
   if (!result.SecretString) {
-    throw new ProviderError(503, 'Jira OAuth not configured on this environment');
+    return { configured: false, reason: 'empty' };
   }
   let parsed;
   try {
     parsed = JSON.parse(result.SecretString);
   } catch {
-    throw new ProviderError(503, 'Jira OAuth secret is not valid JSON');
+    return { configured: false, reason: 'invalid-json' };
   }
   if (!parsed?.client_id || !parsed?.client_secret) {
-    throw new ProviderError(503, 'Jira OAuth secret missing client_id / client_secret');
+    return { configured: false, reason: 'missing-fields' };
   }
-  return { clientId: parsed.client_id, clientSecret: parsed.client_secret };
+  return { configured: true, clientId: parsed.client_id, clientSecret: parsed.client_secret };
+};
+
+const getJiraOAuthCredentials = async () => {
+  const result = await readOAuthSecret('JIRA_OAUTH_SECRET_NAME');
+  if (!result.configured) {
+    throw new ProviderError(503, 'Jira OAuth not configured on this environment');
+  }
+  return { clientId: result.clientId, clientSecret: result.clientSecret };
+};
+
+// Writes a {client_id, client_secret} OAuth pair to the provider's
+// Secrets-Manager slot. Operator-facing — invoked from the Admin panel.
+// Caller validates input shape; this helper just persists.
+const writeOAuthSecret = async (envVarName, clientId, clientSecret) => {
+  const secretId = process.env[envVarName];
+  if (!secretId) {
+    throw new ProviderError(
+      503,
+      'OAuth secret slot is not provisioned in this environment (missing env var)',
+    );
+  }
+  await secrets.send(
+    new PutSecretValueCommand({
+      SecretId: secretId,
+      SecretString: JSON.stringify({ client_id: clientId, client_secret: clientSecret }),
+    }),
+  );
 };
 
 const getVal = (v, key) => {
@@ -451,6 +516,81 @@ export const handler = async (event) => {
     }
   }
 
+  // GET /trackers/providers — operator-configuration status for each
+  // tracker provider. Drives the Admin OAuth-config form and the
+  // project-level "Connect ..." button gating. Returns one entry per
+  // provider with a `configured` boolean computed from its Secrets-
+  // Manager slot.
+  if (
+    httpMethod === 'GET' &&
+    path.endsWith('/trackers/providers') &&
+    !pathParameters.provider &&
+    !pathParameters.projectId
+  ) {
+    if (!userId) return response(401, { error: 'Unauthorized' });
+    const out = [];
+    for (const [id, cfg] of Object.entries(PROVIDER_OAUTH_CONFIG)) {
+      let configured = false;
+      try {
+        const r = await readOAuthSecret(cfg.secretEnvVar);
+        configured = r.configured;
+      } catch (err) {
+        // Treat any unexpected Secrets-Manager error as "not configured"
+        // so the UI can keep rendering. Log so operators can debug.
+        console.error(`Failed to probe ${id} OAuth secret:`, err.message);
+      }
+      out.push({
+        id,
+        label: cfg.label,
+        instances: cfg.instances,
+        configured,
+      });
+    }
+    return response(200, out);
+  }
+
+  // PUT /trackers/providers/{provider}/oauth-config — admin-facing
+  // writer. Persists {client_id, client_secret} to the provider's
+  // Secrets-Manager slot. Cognito-authed (matches the existing
+  // /agents/settings pattern; backend admin gating is a separate
+  // follow-up across all admin endpoints).
+  if (
+    httpMethod === 'PUT' &&
+    path.includes('/trackers/providers/') &&
+    path.endsWith('/oauth-config') &&
+    pathParameters.provider
+  ) {
+    if (!userId) return response(401, { error: 'Unauthorized' });
+    const cfg = PROVIDER_OAUTH_CONFIG[pathParameters.provider];
+    if (!cfg) {
+      return response(400, { error: `Unknown tracker provider: ${pathParameters.provider}` });
+    }
+    let data;
+    try {
+      data = body ? JSON.parse(body) : {};
+    } catch {
+      return response(400, { error: 'Invalid JSON body' });
+    }
+    const clientId = typeof data.clientId === 'string' ? data.clientId.trim() : '';
+    const clientSecret = typeof data.clientSecret === 'string' ? data.clientSecret.trim() : '';
+    if (!clientId || !clientSecret) {
+      return response(400, { error: 'clientId and clientSecret are both required' });
+    }
+    if (clientId.length > 1024 || clientSecret.length > 1024) {
+      return response(400, { error: 'clientId / clientSecret too long' });
+    }
+    try {
+      await writeOAuthSecret(cfg.secretEnvVar, clientId, clientSecret);
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return response(err.status, { error: err.message });
+      }
+      console.error('Failed to write OAuth secret:', err);
+      return response(500, { error: 'Failed to write OAuth secret' });
+    }
+    return response(200, { success: true });
+  }
+
   // GET /trackers
   if (
     httpMethod === 'GET' &&
@@ -635,6 +775,9 @@ export const handler = async (event) => {
           q: queryStringParameters?.q,
           page: queryStringParameters?.page,
           perPage: queryStringParameters?.perPage,
+          // Cursor for providers (Jira Cloud since CHANGE-2046) that require
+          // it; ignored by GitHub which uses page-number pagination.
+          pageToken: queryStringParameters?.pageToken,
         });
         return response(200, issues);
       }

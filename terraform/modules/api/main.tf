@@ -66,6 +66,8 @@ resource "aws_api_gateway_deployment" "main" {
     aws_api_gateway_integration.trackers_callback_provider_get,
     aws_api_gateway_integration.trackers_external_projects_provider_instance_get,
     aws_api_gateway_integration.trackers_connections_provider_instance_post,
+    aws_api_gateway_integration.trackers_providers_get,
+    aws_api_gateway_integration.trackers_providers_provider_oauth_config_put,
     aws_api_gateway_integration.trackers_provider_instance_delete,
     aws_api_gateway_integration.project_trackers_get,
     aws_api_gateway_integration.project_trackers_post,
@@ -113,6 +115,8 @@ resource "aws_api_gateway_deployment" "main" {
     module.cors_trackers_callback_provider,
     module.cors_trackers_external_projects_provider_instance,
     module.cors_trackers_connections_provider_instance,
+    module.cors_trackers_providers,
+    module.cors_trackers_providers_provider_oauth_config,
     module.cors_trackers_provider_instance,
     module.cors_project_trackers,
     module.cors_project_tracker_binding,
@@ -176,6 +180,9 @@ resource "aws_api_gateway_deployment" "main" {
       aws_api_gateway_resource.trackers_callback_provider.id,
       aws_api_gateway_resource.trackers_external_projects_provider_instance.id,
       aws_api_gateway_resource.trackers_connections_provider_instance.id,
+      aws_api_gateway_resource.trackers_providers.id,
+      aws_api_gateway_resource.trackers_providers_provider.id,
+      aws_api_gateway_resource.trackers_providers_provider_oauth_config.id,
       aws_api_gateway_resource.trackers_provider_instance.id,
       # Bump on auth-method changes too — the redeployment triggers only watch
       # resource ids, but flipping callback auth (Cognito → NONE in #197)

@@ -205,11 +205,21 @@ resource "aws_iam_role_policy" "trackers" {
           Resource = "arn:${local.partition}:ssm:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/${var.environment}/jira-token/*"
         },
       ],
+      # Tracker OAuth secrets — read for OAuth flows, write from the
+      # Admin "Tracker OAuth Apps" panel. Both Jira and GitHub now flow
+      # through the trackers Lambda's admin endpoints.
       var.jira_oauth_secret_arn != "" ? [
         {
           Effect   = "Allow"
-          Action   = ["secretsmanager:GetSecretValue"]
+          Action   = ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"]
           Resource = [var.jira_oauth_secret_arn]
+        }
+      ] : [],
+      var.github_oauth_secret_arn != "" ? [
+        {
+          Effect   = "Allow"
+          Action   = ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"]
+          Resource = [var.github_oauth_secret_arn]
         }
       ] : [],
     )
@@ -797,6 +807,7 @@ module "trackers_lambda" {
     JIRA_OAUTH_SECRET_NAME    = var.jira_oauth_secret_name
     JIRA_REDIRECT_URI         = var.jira_redirect_uri
     JIRA_TOKEN_SSM_PREFIX     = "${var.project_name}/${var.environment}/jira-token"
+    GITHUB_OAUTH_SECRET_NAME  = var.github_oauth_secret_name
     ENVIRONMENT               = var.environment
     CORS_ALLOWED_ORIGINS      = var.cors_allowed_origins
   }

@@ -135,6 +135,11 @@ export const persistConnection = async ({
         expiresAt,
       }),
       Type: 'SecureString',
+      // Atlassian access tokens are JWTs that routinely exceed the
+      // 4 KB standard-tier cap. Intelligent-Tiering keeps small values
+      // on the free standard tier and auto-promotes anything larger
+      // to the advanced tier instead of failing with ValidationException.
+      Tier: 'Intelligent-Tiering',
       Overwrite: true,
     }),
   );
@@ -194,6 +199,11 @@ const writeTokens = async (ssm, parameterName, tokens) =>
       Name: parameterName,
       Value: JSON.stringify(tokens),
       Type: 'SecureString',
+      // Atlassian access tokens are JWTs that routinely exceed the
+      // 4 KB standard-tier cap. Intelligent-Tiering keeps small values
+      // on the free standard tier and auto-promotes anything larger
+      // to the advanced tier instead of failing with ValidationException.
+      Tier: 'Intelligent-Tiering',
       Overwrite: true,
     }),
   );
@@ -318,10 +328,17 @@ const mapIssueToTrackerIssue = (i, siteHost) => {
   const fields = i.fields || {};
   const reporter = fields.reporter || {};
   const url = `https://${siteHost}/browse/${i.key}`;
+  // entityType surfaces Jira's per-issue type (Epic / Story / Task / Bug /
+  // Sub-task) so the UI can show what kind of resource the user is looking
+  // at. iconUrl is Atlassian's per-type icon (16×16 PNG hosted by the
+  // Jira instance); the frontend renders it inline next to the title.
+  const issueType = fields.issuetype || {};
   return {
     resourceId: i.key,
     resourceUrl: url,
     resourceType: 'issue',
+    entityType: issueType.name || null,
+    entityIconUrl: issueType.iconUrl || null,
     title: fields.summary || '',
     body: fields.description ? adfToMarkdown(fields.description) : null,
     state: stateFromStatus(fields),
@@ -402,11 +419,20 @@ const listIssues = async ({ ddb, ssm, secrets, userId }, projectKey, opts = {}) 
   const state = ['open', 'closed', 'all'].includes(opts.state) ? opts.state : 'open';
   const page = parsePageNumber(opts.page);
   const perPage = parsePerPage(opts.perPage);
-  const startAt = (page - 1) * perPage;
+  const pageToken = typeof opts.pageToken === 'string' && opts.pageToken ? opts.pageToken : null;
 
+  // Atlassian deprecated `/rest/api/3/search` (CHANGE-2046). The replacement
+  // `/rest/api/3/search/jql` uses cursor pagination (`nextPageToken`) and
+  // doesn't return a total by default. We thread an opaque `pageToken`
+  // through the provider DTO so the frontend's sequential `listIssuePages`
+  // generator can drive paging without knowing it's cursor-based; the
+  // user-visible `page` is still incremented in the generator and is just
+  // a counter on this side.
   const jql = buildJql(projectKey, { state, q: opts.q });
-  const fields = 'summary,status,labels,reporter,created,updated,description';
-  const url = `/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${perPage}&fields=${fields}`;
+  const fields = 'summary,status,labels,reporter,created,updated,description,issuetype';
+  const params = new URLSearchParams({ jql, maxResults: String(perPage), fields });
+  if (pageToken) params.set('nextPageToken', pageToken);
+  const url = `/rest/api/3/search/jql?${params.toString()}`;
 
   const r = await jiraFetch(ctx, url);
   const data = await r.json().catch(() => ({}));
@@ -416,11 +442,11 @@ const listIssues = async ({ ddb, ssm, secrets, userId }, projectKey, opts = {}) 
 
   const rawItems = Array.isArray(data.issues) ? data.issues : [];
   const items = rawItems.map((i) => mapIssueToTrackerIssue(i, ctx.siteHost));
-  const total = Number.isFinite(data.total) ? data.total : null;
-  const hasNext = total != null ? startAt + items.length < total : items.length === perPage;
+  const nextPageToken = typeof data.nextPageToken === 'string' ? data.nextPageToken : null;
+  const hasNext = data.isLast === true ? false : !!nextPageToken;
   const hasPrev = page > 1;
 
-  return { items, page, perPage, hasNext, hasPrev, totalCount: total };
+  return { items, page, perPage, hasNext, hasPrev, totalCount: null, nextPageToken };
 };
 
 const getIssue = async ({ ddb, ssm, secrets, userId }, projectKey, resourceId) => {

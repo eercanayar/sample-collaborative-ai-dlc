@@ -13,6 +13,7 @@ import {
   trackersService,
   type ExternalProject,
   type TrackerConnection,
+  type TrackerProviderStatus,
 } from '../services/trackers';
 import { agentsService } from '../services/agents';
 import { Button } from '@/components/ui/button';
@@ -96,6 +97,9 @@ export default function ProjectSettings() {
   // Cross-project tracker connections (Jira Cloud, GitHub, …). Drives the
   // "Connect Jira Cloud" CTA and downstream picker flows. Phase 3 / #197.
   const [trackerConnections, setTrackerConnections] = useState<TrackerConnection[]>([]);
+  // Operator OAuth-app config — flips the Connect CTA to disabled with a
+  // helper hint when the deployment hasn't populated the secret yet.
+  const [trackerProviders, setTrackerProviders] = useState<TrackerProviderStatus[]>([]);
   const [connectingJira, setConnectingJira] = useState(false);
   const [showJiraProjectPicker, setShowJiraProjectPicker] = useState(false);
   const [jiraProjects, setJiraProjects] = useState<ExternalProject[]>([]);
@@ -142,10 +146,11 @@ export default function ProjectSettings() {
   const loadData = useCallback(async () => {
     if (!projectId) return;
     try {
-      const [proj, mems, conns] = await Promise.all([
+      const [proj, mems, conns, providers] = await Promise.all([
         projectsService.get(projectId),
         projectsService.listMembers(projectId),
         trackersService.listConnections().catch(() => []),
+        trackersService.listProviders().catch(() => []),
       ]);
       setProject(proj);
       setEditName(proj.name);
@@ -153,6 +158,7 @@ export default function ProjectSettings() {
       setEditAgentCli(proj.agentCli ?? 'kiro');
       setMembers(Array.isArray(mems) ? mems : []);
       setTrackerConnections(Array.isArray(conns) ? conns : []);
+      setTrackerProviders(Array.isArray(providers) ? providers : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load project');
     } finally {
@@ -630,18 +636,41 @@ export default function ProjectSettings() {
                     const jiraConnected = trackerConnections.some(
                       (c) => c.provider === 'jira-cloud',
                     );
-                    return jiraConnected ? (
-                      <div className="flex justify-end pt-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={openJiraProjectPicker}
-                          disabled={togglingTracker}
-                        >
-                          Add Jira project
-                        </Button>
-                      </div>
-                    ) : (
+                    const jiraProvider = trackerProviders.find((p) => p.id === 'jira-cloud');
+                    const jiraConfigured = jiraProvider?.configured ?? false;
+                    if (jiraConnected) {
+                      return (
+                        <div className="flex justify-end pt-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={openJiraProjectPicker}
+                            disabled={togglingTracker}
+                          >
+                            Add Jira project
+                          </Button>
+                        </div>
+                      );
+                    }
+                    if (!jiraConfigured) {
+                      return (
+                        <div className="flex flex-col items-end gap-1 pt-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled
+                            title="Jira Cloud OAuth credentials are not configured for this deployment."
+                          >
+                            Connect Jira Cloud
+                          </Button>
+                          <p className="text-[11px] text-muted-foreground max-w-xs text-right">
+                            Jira Cloud isn’t configured for this deployment. Ask an administrator
+                            to add OAuth credentials in <strong>Admin → Tracker OAuth Apps</strong>.
+                          </p>
+                        </div>
+                      );
+                    }
+                    return (
                       <div className="flex justify-end pt-2">
                         <Button
                           size="sm"

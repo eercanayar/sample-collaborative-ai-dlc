@@ -1367,6 +1367,27 @@ resource "aws_api_gateway_resource" "trackers_connections_provider_instance" {
   path_part   = "{instance}"
 }
 
+# /trackers/providers — operator OAuth-config status + admin secret
+# writer. Sibling to the `{provider}` path parameter below; API Gateway
+# matches the literal `providers` first when both are present.
+resource "aws_api_gateway_resource" "trackers_providers" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.trackers_root.id
+  path_part   = "providers"
+}
+
+resource "aws_api_gateway_resource" "trackers_providers_provider" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.trackers_providers.id
+  path_part   = "{provider}"
+}
+
+resource "aws_api_gateway_resource" "trackers_providers_provider_oauth_config" {
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  parent_id   = aws_api_gateway_resource.trackers_providers_provider.id
+  path_part   = "oauth-config"
+}
+
 # /trackers/{provider}/{instance}
 resource "aws_api_gateway_resource" "trackers_provider" {
   rest_api_id = aws_api_gateway_rest_api.main.id
@@ -1550,6 +1571,57 @@ module "cors_trackers_connections_provider_instance" {
   source      = "./cors"
   rest_api_id = aws_api_gateway_rest_api.main.id
   resource_id = aws_api_gateway_resource.trackers_connections_provider_instance.id
+}
+
+# GET /trackers/providers — operator OAuth-config status
+resource "aws_api_gateway_method" "trackers_providers_get" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.trackers_providers.id
+  http_method   = "GET"
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+}
+
+resource "aws_api_gateway_integration" "trackers_providers_get" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.trackers_providers.id
+  http_method             = aws_api_gateway_method.trackers_providers_get.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = local.trackers_integration_uri
+}
+
+module "cors_trackers_providers" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.trackers_providers.id
+}
+
+# PUT /trackers/providers/{provider}/oauth-config — admin secret writer
+resource "aws_api_gateway_method" "trackers_providers_provider_oauth_config_put" {
+  rest_api_id   = aws_api_gateway_rest_api.main.id
+  resource_id   = aws_api_gateway_resource.trackers_providers_provider_oauth_config.id
+  http_method   = "PUT"
+  authorization = "COGNITO_USER_POOLS"
+  authorizer_id = aws_api_gateway_authorizer.cognito.id
+  request_parameters = {
+    "method.request.path.provider" = true
+  }
+}
+
+resource "aws_api_gateway_integration" "trackers_providers_provider_oauth_config_put" {
+  rest_api_id             = aws_api_gateway_rest_api.main.id
+  resource_id             = aws_api_gateway_resource.trackers_providers_provider_oauth_config.id
+  http_method             = aws_api_gateway_method.trackers_providers_provider_oauth_config_put.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = local.trackers_integration_uri
+}
+
+module "cors_trackers_providers_provider_oauth_config" {
+  source      = "./cors"
+  rest_api_id = aws_api_gateway_rest_api.main.id
+  resource_id = aws_api_gateway_resource.trackers_providers_provider_oauth_config.id
 }
 
 # DELETE /trackers/{provider}/{instance}

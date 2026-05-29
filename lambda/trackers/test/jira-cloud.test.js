@@ -268,9 +268,9 @@ describe('jira-cloud — provider methods', () => {
   });
 
   describe('listIssues', () => {
-    it('builds open-state JQL by default and returns mapped issues', async () => {
+    it('hits the new /search/jql endpoint, builds open-state JQL by default, and returns mapped issues', async () => {
       fetchMock.mockResolvedValueOnce(
-        okResponse({ issues: [issueFixture()], total: 1, startAt: 0, maxResults: 30 }),
+        okResponse({ issues: [issueFixture()], isLast: true }),
       );
       const page = await jiraProvider.listIssues(ctx(), 'PROJ', {});
       expect(page.items).toHaveLength(1);
@@ -283,43 +283,60 @@ describe('jira-cloud — provider methods', () => {
         labels: [{ name: 'enhancement' }],
       });
       expect(page.items[0].body).toBe('We need login.');
-      const url = decodeURIComponent(fetchMock.mock.calls[0][0]);
+      // URLSearchParams form-encodes spaces as `+`; convert before
+      // decoding so JQL clauses read like the user wrote them.
+      const url = decodeURIComponent(fetchMock.mock.calls[0][0].replace(/\+/g, ' '));
+      expect(url).toContain('/rest/api/3/search/jql');
       expect(url).toContain('project = "PROJ"');
       expect(url).toContain('statusCategory != Done');
       expect(url).not.toContain('text ~');
+      expect(url).not.toContain('startAt=');
+      expect(page.hasNext).toBe(false);
+      expect(page.totalCount).toBeNull();
     });
 
     it('builds closed-state JQL with statusCategory = Done', async () => {
-      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], total: 0 }));
+      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], isLast: true }));
       await jiraProvider.listIssues(ctx(), 'PROJ', { state: 'closed' });
-      const url = decodeURIComponent(fetchMock.mock.calls[0][0]);
+      // URLSearchParams form-encodes spaces as `+`; convert before
+      // decoding so JQL clauses read like the user wrote them.
+      const url = decodeURIComponent(fetchMock.mock.calls[0][0].replace(/\+/g, ' '));
       expect(url).toContain('statusCategory = Done');
     });
 
     it('appends `text ~ "..."` when q is provided', async () => {
-      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], total: 0 }));
+      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], isLast: true }));
       await jiraProvider.listIssues(ctx(), 'PROJ', { q: 'login flow' });
-      const url = decodeURIComponent(fetchMock.mock.calls[0][0]);
+      // URLSearchParams form-encodes spaces as `+`; convert before
+      // decoding so JQL clauses read like the user wrote them.
+      const url = decodeURIComponent(fetchMock.mock.calls[0][0].replace(/\+/g, ' '));
       expect(url).toContain('text ~ "login flow"');
     });
 
     it('escapes JQL string literals to prevent injection', async () => {
-      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], total: 0 }));
+      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], isLast: true }));
       await jiraProvider.listIssues(ctx(), 'PROJ', { q: 'foo" OR bar' });
-      const url = decodeURIComponent(fetchMock.mock.calls[0][0]);
+      // URLSearchParams form-encodes spaces as `+`; convert before
+      // decoding so JQL clauses read like the user wrote them.
+      const url = decodeURIComponent(fetchMock.mock.calls[0][0].replace(/\+/g, ' '));
       expect(url).toContain('text ~ "foo\\" OR bar"');
     });
 
-    it('sets startAt and maxResults from page/perPage', async () => {
-      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], total: 0 }));
-      await jiraProvider.listIssues(ctx(), 'PROJ', { page: '3', perPage: '50' });
-      const url = fetchMock.mock.calls[0][0];
-      expect(url).toContain('startAt=100');
-      expect(url).toContain('maxResults=50');
+    it('forwards an opaque pageToken cursor when provided', async () => {
+      fetchMock.mockResolvedValueOnce(
+        okResponse({ issues: [], nextPageToken: 'cursor-2' }),
+      );
+      const result = await jiraProvider.listIssues(ctx(), 'PROJ', { pageToken: 'cursor-1' });
+      // URLSearchParams form-encodes spaces as `+`; convert before
+      // decoding so JQL clauses read like the user wrote them.
+      const url = decodeURIComponent(fetchMock.mock.calls[0][0].replace(/\+/g, ' '));
+      expect(url).toContain('nextPageToken=cursor-1');
+      expect(result.nextPageToken).toBe('cursor-2');
+      expect(result.hasNext).toBe(true);
     });
 
     it('clamps perPage to 100', async () => {
-      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], total: 0 }));
+      fetchMock.mockResolvedValueOnce(okResponse({ issues: [], isLast: true }));
       await jiraProvider.listIssues(ctx(), 'PROJ', { perPage: '500' });
       const url = fetchMock.mock.calls[0][0];
       expect(url).toContain('maxResults=100');
@@ -335,7 +352,7 @@ describe('jira-cloud — provider methods', () => {
         .mockResolvedValueOnce(
           okResponse({ access_token: 'new-at', refresh_token: 'new-rt', expires_in: 1800 }),
         )
-        .mockResolvedValueOnce(okResponse({ issues: [issueFixture()], total: 1 }));
+        .mockResolvedValueOnce(okResponse({ issues: [issueFixture()], isLast: true }));
 
       const page = await jiraProvider.listIssues(ctx(), 'PROJ', {});
       expect(page.items).toHaveLength(1);
@@ -369,7 +386,7 @@ describe('jira-cloud — provider methods', () => {
               },
             }),
           ],
-          total: 1,
+          isLast: true,
         }),
       );
       const page = await jiraProvider.listIssues(ctx(), 'PROJ', {});
@@ -392,7 +409,7 @@ describe('jira-cloud — provider methods', () => {
         .mockResolvedValueOnce(
           okResponse({ access_token: 'fresh-at', refresh_token: 'fresh-rt', expires_in: 3600 }),
         )
-        .mockResolvedValueOnce(okResponse({ issues: [], total: 0 }));
+        .mockResolvedValueOnce(okResponse({ issues: [], isLast: true }));
       await jiraProvider.listIssues(ctx(), 'PROJ', {});
       expect(fetchMock.mock.calls[0][0]).toBe('https://auth.atlassian.com/oauth/token');
       expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer fresh-at');

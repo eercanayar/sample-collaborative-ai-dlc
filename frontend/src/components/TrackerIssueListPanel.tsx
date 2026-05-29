@@ -356,13 +356,33 @@ export function TrackerIssueListPanel({ project, binding, sprints, onSprintCreat
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
+                      {issue.entityType && (
+                        <Badge
+                          variant="secondary"
+                          className="text-[9px] h-4 px-1.5 gap-1 shrink-0"
+                          title={`${issue.entityType} (from ${chrome.resourceLabel.replace(/ issue$/, '')})`}
+                        >
+                          {issue.entityIconUrl && (
+                            <img
+                              src={issue.entityIconUrl}
+                              alt=""
+                              className="h-3 w-3"
+                              loading="lazy"
+                            />
+                          )}
+                          {issue.entityType}
+                        </Badge>
+                      )}
                       <a
                         href={issue.resourceUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-sm font-medium hover:underline truncate"
                       >
-                        #{issue.resourceId} {issue.title}
+                        {/^\d+$/.test(issue.resourceId)
+                          ? `#${issue.resourceId}`
+                          : issue.resourceId}{' '}
+                        {issue.title}
                       </a>
                       {issue.labels.slice(0, 3).map((l) => (
                         <Badge

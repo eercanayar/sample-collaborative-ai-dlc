@@ -91,6 +91,10 @@ const mapIssueToTrackerIssue = (i) => ({
   resourceId: String(i.number),
   resourceUrl: i.html_url,
   resourceType: 'issue',
+  // GitHub issues are flat — no per-issue type. Left null so the
+  // normalized shape matches Jira's; the UI hides the chip when null.
+  entityType: null,
+  entityIconUrl: null,
   title: i.title,
   body: i.body ?? null,
   state: i.state === 'closed' ? 'closed' : 'open',
