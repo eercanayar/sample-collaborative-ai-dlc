@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHmac, timingSafeEqual } from 'node:crypto';
 import gremlin from 'gremlin';
 import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
@@ -11,8 +11,15 @@ import {
   ScanCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { SSMClient, DeleteParameterCommand } from '@aws-sdk/client-ssm';
+import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { buildResponse } from '../shared/response.js';
 import { getProvider, KNOWN_PROVIDERS, ProviderError } from './providers/index.js';
+import {
+  buildAuthorizeUrl,
+  exchangeCode,
+  listAccessibleResources,
+  persistConnection,
+} from './providers/jira-cloud.js';
 
 const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
 const traversal = gremlin.process.AnonymousTraversalSource.traversal;
@@ -20,6 +27,59 @@ const __ = gremlin.process.statics;
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const ssm = new SSMClient({});
+const secrets = new SecretsManagerClient({});
+
+// HMAC-signed envelope for the OAuth `state` parameter and the multi-site
+// `ticket` payload. Mirrors the pattern used in lambda/github/index.js —
+// see the comment there for why we re-use the OAuth client_secret rather
+// than maintaining a separate HMAC key.
+const STATE_TTL_MS = 10 * 60 * 1000;
+
+const signEnvelope = (payload, secret) => {
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = createHmac('sha256', secret).update(data).digest('hex');
+  return `${data}.${sig}`;
+};
+
+const verifyEnvelope = (token, secret) => {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expected = createHmac('sha256', secret).update(data).digest('hex');
+  try {
+    if (!timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'))) return null;
+  } catch {
+    return null;
+  }
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(data, 'base64url').toString());
+  } catch {
+    return null;
+  }
+  if (!payload.ts || Date.now() - payload.ts > STATE_TTL_MS) return null;
+  return payload;
+};
+
+const getJiraOAuthCredentials = async () => {
+  const result = await secrets.send(
+    new GetSecretValueCommand({ SecretId: process.env.JIRA_OAUTH_SECRET_NAME }),
+  );
+  if (!result.SecretString) {
+    throw new ProviderError(503, 'Jira OAuth not configured on this environment');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(result.SecretString);
+  } catch {
+    throw new ProviderError(503, 'Jira OAuth secret is not valid JSON');
+  }
+  if (!parsed?.client_id || !parsed?.client_secret) {
+    throw new ProviderError(503, 'Jira OAuth secret missing client_id / client_secret');
+  }
+  return { clientId: parsed.client_id, clientSecret: parsed.client_secret };
+};
 
 const getVal = (v, key) => {
   if (!v) return '';
@@ -181,7 +241,28 @@ const disconnectTracker = async (response, userId, provider, instance) => {
     );
     return response(200, { success: true });
   }
-  // Phase 3: jira-cloud disconnect from tracker-connections + SSM.
+  if (provider === 'jira-cloud' && instance === 'cloud') {
+    const { Item } = await ddb.send(
+      new GetCommand({
+        TableName: process.env.TRACKER_CONNECTIONS_TABLE,
+        Key: { userId, providerInstance: 'jira-cloud#cloud' },
+      }),
+    );
+    if (Item?.parameterName) {
+      try {
+        await ssm.send(new DeleteParameterCommand({ Name: Item.parameterName }));
+      } catch (e) {
+        console.error('Failed to delete jira token parameter:', e.message);
+      }
+    }
+    await ddb.send(
+      new DeleteCommand({
+        TableName: process.env.TRACKER_CONNECTIONS_TABLE,
+        Key: { userId, providerInstance: 'jira-cloud#cloud' },
+      }),
+    );
+    return response(200, { success: true });
+  }
   return response(400, { error: `Disconnect not implemented for ${provider}/${instance}` });
 };
 
@@ -190,24 +271,184 @@ export const handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return response(200, {});
 
   const userId = requireUserId(event);
-  if (!userId) return response(401, { error: 'Unauthorized' });
-
   const { httpMethod, queryStringParameters, body, path = '' } = event;
   const pathParameters = event.pathParameters || {};
 
-  // Auth/callback stubs — real OAuth for github-issues lives at /github/auth.
-  // Phase 3 implements jira-cloud here.
-  if (path.startsWith('/trackers/auth/') || path.startsWith('/trackers/callback/')) {
-    const providerId = pathParameters.provider || path.split('/')[3];
+  // CloudFront prepends the stage prefix (`/api`) to the path the lambda
+  // sees, so anchor-relative checks like `startsWith('/trackers/...')` would
+  // miss in production while still passing locally. Switch to `includes`
+  // for the route-prefix matching below — same pattern Phase 2 relied on
+  // with `endsWith(...)` and `pathParameters`.
+
+  // The OAuth callback is the only public route — it's invoked by the
+  // tracker provider (Atlassian) and cannot carry a Cognito JWT. Every
+  // other route in this handler requires an authenticated user.
+  const isPublicCallback = path.includes('/trackers/callback/');
+  if (!isPublicCallback && !userId) return response(401, { error: 'Unauthorized' });
+
+  // /trackers/auth/{provider} — Cognito-authed; Atlassian for jira-cloud.
+  // /trackers/callback/{provider} — NONE auth; the OAuth provider redirects here.
+  if (path.includes('/trackers/auth/') || path.includes('/trackers/callback/')) {
+    // pathParameters.provider is set by API Gateway's path templating, but
+    // local invocations may pass a bare path string — fall back to splitting.
+    const providerId =
+      pathParameters.provider || path.split('/').filter(Boolean).slice(-1)[0] || '';
     if (providerId === 'github-issues') {
       return response(501, {
         error: 'github-issues auth lives at /github/auth — connect GitHub there',
       });
     }
+    if (providerId === 'jira-cloud') {
+      try {
+        if (path.includes('/trackers/auth/')) {
+          if (!userId) return response(401, { error: 'Unauthorized' });
+          const { clientId, clientSecret } = await getJiraOAuthCredentials();
+          const state = signEnvelope({ userId, ts: Date.now() }, clientSecret);
+          const url = buildAuthorizeUrl({
+            clientId,
+            redirectUri: process.env.JIRA_REDIRECT_URI,
+            state,
+          });
+          return response(200, { url });
+        }
+        // /trackers/callback/jira-cloud — Atlassian redirect, no Cognito JWT.
+        const { code, state } = queryStringParameters || {};
+        if (!code) return response(400, { error: 'Missing code parameter' });
+        if (!state) return response(400, { error: 'Missing state parameter' });
+        const { clientId, clientSecret } = await getJiraOAuthCredentials();
+        const statePayload = verifyEnvelope(decodeURIComponent(state), clientSecret);
+        if (!statePayload?.userId) {
+          return response(400, { error: 'Invalid or expired state' });
+        }
+        const tokens = await exchangeCode({
+          clientId,
+          clientSecret,
+          redirectUri: process.env.JIRA_REDIRECT_URI,
+          code,
+        });
+        const resources = await listAccessibleResources(tokens.accessToken);
+        if (resources.length === 0) {
+          return response(400, { error: 'No Atlassian sites accessible to this account' });
+        }
+        if (resources.length === 1) {
+          await persistConnection({
+            ddb,
+            ssm,
+            userId: statePayload.userId,
+            resource: resources[0],
+            tokens,
+            scope: 'read:jira-work read:jira-user offline_access',
+          });
+          return response(200, { success: true });
+        }
+        // Multi-site: defer the row write until the user picks. The ticket
+        // signs the just-issued tokens so we don't need a DDB scratch row.
+        const ticket = signEnvelope(
+          {
+            userId: statePayload.userId,
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            expiresIn: tokens.expiresIn,
+            ts: Date.now(),
+          },
+          clientSecret,
+        );
+        return response(200, {
+          pendingChoice: {
+            ticket,
+            resources: resources.map((r) => ({
+              cloudId: r.cloudId,
+              name: r.name,
+              host: r.host,
+              url: r.url,
+            })),
+          },
+        });
+      } catch (err) {
+        if (err instanceof ProviderError) {
+          return response(err.status, { error: err.message, ...err.extra });
+        }
+        console.error('Jira auth/callback error:', err);
+        return response(500, { error: 'Internal server error' });
+      }
+    }
     if (KNOWN_PROVIDERS.includes(providerId)) {
       return response(501, { error: `Auth flow for ${providerId} not yet implemented` });
     }
     return response(404, { error: 'Unknown provider' });
+  }
+
+  // POST /trackers/connections/{provider}/{instance} — finalize an OAuth flow
+  // that returned a pendingChoice. Today only jira-cloud uses this.
+  if (
+    httpMethod === 'POST' &&
+    path.includes('/trackers/connections/') &&
+    pathParameters.provider &&
+    pathParameters.instance
+  ) {
+    if (!userId) return response(401, { error: 'Unauthorized' });
+    if (pathParameters.provider !== 'jira-cloud' || pathParameters.instance !== 'cloud') {
+      return response(404, { error: 'Unknown provider connection' });
+    }
+    try {
+      const data = body ? JSON.parse(body) : {};
+      if (!data.ticket || !data.cloudId) {
+        return response(400, { error: 'ticket and cloudId are required' });
+      }
+      const { clientSecret } = await getJiraOAuthCredentials();
+      const ticketPayload = verifyEnvelope(data.ticket, clientSecret);
+      if (!ticketPayload?.userId || ticketPayload.userId !== userId) {
+        return response(400, { error: 'Invalid or expired ticket' });
+      }
+      const resources = await listAccessibleResources(ticketPayload.accessToken);
+      const chosen = resources.find((r) => r.cloudId === data.cloudId);
+      if (!chosen) {
+        return response(400, { error: 'Chosen cloudId is not accessible to this account' });
+      }
+      await persistConnection({
+        ddb,
+        ssm,
+        userId,
+        resource: chosen,
+        tokens: {
+          accessToken: ticketPayload.accessToken,
+          refreshToken: ticketPayload.refreshToken,
+          expiresIn: ticketPayload.expiresIn,
+        },
+        scope: 'read:jira-work read:jira-user offline_access',
+      });
+      return response(200, { success: true });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        return response(err.status, { error: err.message, ...err.extra });
+      }
+      console.error('Jira finalize error:', err);
+      return response(500, { error: 'Internal server error' });
+    }
+  }
+
+  // GET /trackers/external-projects/{provider}/{instance} — picker for
+  // listing the user's accessible Jira projects (or future providers'
+  // equivalents) before creating a binding.
+  if (
+    httpMethod === 'GET' &&
+    path.includes('/trackers/external-projects/') &&
+    pathParameters.provider &&
+    pathParameters.instance
+  ) {
+    if (!userId) return response(401, { error: 'Unauthorized' });
+    let providerImpl;
+    try {
+      providerImpl = getProvider(pathParameters.provider, pathParameters.instance);
+    } catch (err) {
+      return handleProviderError(response, err);
+    }
+    try {
+      const items = await providerImpl.listExternalProjects({ ddb, ssm, secrets, userId });
+      return response(200, items);
+    } catch (err) {
+      return handleProviderError(response, err);
+    }
   }
 
   // GET /trackers
@@ -281,8 +522,7 @@ export const handler = async (event) => {
         return handleProviderError(response, err);
       }
 
-      // For github-issues, require an active GitHub connection so the binding
-      // is actually usable. For Jira (Phase 3) this will check tracker-connections.
+      // Require an active connection so the binding is actually usable.
       if (provider === 'github-issues') {
         const { Item } = await ddb.send(
           new GetCommand({
@@ -292,6 +532,16 @@ export const handler = async (event) => {
         );
         if (!Item) {
           return response(400, { error: 'GitHub not connected' });
+        }
+      } else if (provider === 'jira-cloud') {
+        const { Item } = await ddb.send(
+          new GetCommand({
+            TableName: process.env.TRACKER_CONNECTIONS_TABLE,
+            Key: { userId, providerInstance: `${provider}#${instance}` },
+          }),
+        );
+        if (!Item) {
+          return response(400, { error: 'Jira Cloud not connected' });
         }
       }
 
@@ -357,7 +607,7 @@ export const handler = async (event) => {
       return handleProviderError(response, err);
     }
 
-    const ctx = { ddb, ssm, userId };
+    const ctx = { ddb, ssm, secrets, userId };
 
     try {
       const resourceId = pathParameters.resourceId;

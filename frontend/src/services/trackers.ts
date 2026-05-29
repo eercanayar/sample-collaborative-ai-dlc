@@ -54,6 +54,28 @@ export interface AddTrackerInput {
   displayName?: string;
 }
 
+// Provider-agnostic shape returned by /trackers/external-projects/{p}/{i}.
+// Today only jira-cloud implements it (Phase 3); github-issues uses
+// free-form repo input rather than a picker.
+export interface ExternalProject {
+  key: string;
+  name: string;
+  displayKey?: string;
+}
+
+// Multi-site Jira callback payload — when the user has access to >1 Atlassian
+// site, the callback returns the list and a signed `ticket` to finalize with.
+export interface JiraPendingChoice {
+  ticket: string;
+  resources: { cloudId: string; name: string; host: string | null; url: string }[];
+}
+
+export interface JiraCallbackResult {
+  success?: boolean;
+  pendingChoice?: JiraPendingChoice;
+  error?: string;
+}
+
 const CACHE_TTL_MS = 60_000;
 
 interface CacheEntry {
@@ -97,6 +119,13 @@ export const trackersService = {
   listConnections: () => api.get<TrackerConnection[]>('/trackers'),
   disconnect: (provider: string, instance: string) =>
     api.delete(`/trackers/${provider}/${instance}`),
+  getAuthUrl: (provider: string) => api.get<{ url: string }>(`/trackers/auth/${provider}`),
+  // Finalize a multi-site Jira flow. The OAuth callback page calls this
+  // with the signed ticket from the previous step.
+  finalizeJiraConnection: (ticket: string, cloudId: string) =>
+    api.post<{ success: true }>('/trackers/connections/jira-cloud/cloud', { ticket, cloudId }),
+  listExternalProjects: (provider: string, instance: string) =>
+    api.get<ExternalProject[]>(`/trackers/external-projects/${provider}/${instance}`),
 
   // Project-binding lifecycle
   listForProject: (projectId: string) =>

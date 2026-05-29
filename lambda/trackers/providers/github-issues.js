@@ -1,5 +1,6 @@
 import { GetCommand } from '@aws-sdk/lib-dynamodb';
 import { GetParameterCommand } from '@aws-sdk/client-ssm';
+import { ProviderError } from './errors.js';
 
 const GIT_TOKEN_PARAM_PATTERN = /^\/[\w-]+\/[\w-]+\/[\w-]+\/[\w-]+$/;
 
@@ -85,16 +86,6 @@ const splitOwnerRepo = (externalProjectKey) => {
   }
   return { owner: parts[0], repo: parts[1] };
 };
-
-// Normalized → caller. Raised with a status code so the route layer can
-// translate without knowing GitHub specifics.
-export class ProviderError extends Error {
-  constructor(status, message, extra = {}) {
-    super(message);
-    this.status = status;
-    this.extra = extra;
-  }
-}
 
 const mapIssueToTrackerIssue = (i) => ({
   resourceId: String(i.number),

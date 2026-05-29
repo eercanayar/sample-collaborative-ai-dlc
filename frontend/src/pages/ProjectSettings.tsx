@@ -9,7 +9,11 @@ import {
   type AgentCli,
   type TrackerBinding,
 } from '../services/projects';
-import { trackersService } from '../services/trackers';
+import {
+  trackersService,
+  type ExternalProject,
+  type TrackerConnection,
+} from '../services/trackers';
 import { agentsService } from '../services/agents';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -89,6 +93,16 @@ export default function ProjectSettings() {
   // wired to. Replaces the legacy `issueIntegrationEnabled` boolean (#196).
   const [togglingTracker, setTogglingTracker] = useState(false);
 
+  // Cross-project tracker connections (Jira Cloud, GitHub, …). Drives the
+  // "Connect Jira Cloud" CTA and downstream picker flows. Phase 3 / #197.
+  const [trackerConnections, setTrackerConnections] = useState<TrackerConnection[]>([]);
+  const [connectingJira, setConnectingJira] = useState(false);
+  const [showJiraProjectPicker, setShowJiraProjectPicker] = useState(false);
+  const [jiraProjects, setJiraProjects] = useState<ExternalProject[]>([]);
+  const [jiraProjectsLoading, setJiraProjectsLoading] = useState(false);
+  const [chosenJiraProjectKey, setChosenJiraProjectKey] = useState<string | null>(null);
+  const [savingJiraBinding, setSavingJiraBinding] = useState(false);
+
   const [editAgentCli, setEditAgentCli] = useState<AgentCli>('kiro');
   const [savingAgentCli, setSavingAgentCli] = useState(false);
   const [availableCliNames, setAvailableCliNames] = useState<AgentCli[]>(['kiro']);
@@ -128,15 +142,17 @@ export default function ProjectSettings() {
   const loadData = useCallback(async () => {
     if (!projectId) return;
     try {
-      const [proj, mems] = await Promise.all([
+      const [proj, mems, conns] = await Promise.all([
         projectsService.get(projectId),
         projectsService.listMembers(projectId),
+        trackersService.listConnections().catch(() => []),
       ]);
       setProject(proj);
       setEditName(proj.name);
       setEditGitRepo(proj.gitRepo);
       setEditAgentCli(proj.agentCli ?? 'kiro');
       setMembers(Array.isArray(mems) ? mems : []);
+      setTrackerConnections(Array.isArray(conns) ? conns : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load project');
     } finally {
@@ -235,6 +251,58 @@ export default function ProjectSettings() {
       setError(err instanceof Error ? err.message : 'Failed to enable tracker');
     } finally {
       setTogglingTracker(false);
+    }
+  };
+
+  const handleConnectJira = async () => {
+    clearMessages();
+    setConnectingJira(true);
+    try {
+      const { url } = await trackersService.getAuthUrl('jira-cloud');
+      window.location.href = url;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start Jira Cloud OAuth');
+      setConnectingJira(false);
+    }
+  };
+
+  const openJiraProjectPicker = async () => {
+    clearMessages();
+    setShowJiraProjectPicker(true);
+    setJiraProjects([]);
+    setChosenJiraProjectKey(null);
+    setJiraProjectsLoading(true);
+    try {
+      const list = await trackersService.listExternalProjects('jira-cloud', 'cloud');
+      setJiraProjects(list);
+      if (list.length > 0) setChosenJiraProjectKey(list[0].key);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to list Jira projects');
+      setShowJiraProjectPicker(false);
+    } finally {
+      setJiraProjectsLoading(false);
+    }
+  };
+
+  const handleAddJiraBinding = async () => {
+    if (!projectId || !chosenJiraProjectKey) return;
+    clearMessages();
+    setSavingJiraBinding(true);
+    try {
+      const chosen = jiraProjects.find((p) => p.key === chosenJiraProjectKey);
+      await trackersService.addToProject(projectId, {
+        provider: 'jira-cloud',
+        instance: 'cloud',
+        externalProjectKey: chosenJiraProjectKey,
+        displayName: chosen?.name || chosenJiraProjectKey,
+      });
+      setShowJiraProjectPicker(false);
+      await loadData();
+      setSuccess('Jira project bound to this collaborative project.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add Jira project');
+    } finally {
+      setSavingJiraBinding(false);
     }
   };
 
@@ -509,31 +577,37 @@ export default function ProjectSettings() {
                   </p>
                 ) : (
                   <div className="space-y-2">
-                    {project?.trackers.map((b) => (
-                      <div
-                        key={b.id}
-                        className="flex items-center justify-between gap-3 border rounded-md p-3"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium">
-                            {b.provider === 'github-issues' ? 'GitHub Issues' : b.provider}
-                          </p>
-                          <p className="text-xs text-muted-foreground truncate">
-                            {b.displayName || b.externalProjectKey}
-                          </p>
+                    {project?.trackers.map((b) => {
+                      const providerLabel =
+                        b.provider === 'github-issues'
+                          ? 'GitHub Issues'
+                          : b.provider === 'jira-cloud'
+                            ? 'Jira Cloud'
+                            : b.provider;
+                      return (
+                        <div
+                          key={b.id}
+                          className="flex items-center justify-between gap-3 border rounded-md p-3"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium">{providerLabel}</p>
+                            <p className="text-xs text-muted-foreground truncate">
+                              {b.displayName || b.externalProjectKey}
+                            </p>
+                          </div>
+                          {canEditProject && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleRemoveTracker(b)}
+                              disabled={togglingTracker}
+                            >
+                              Remove
+                            </Button>
+                          )}
                         </div>
-                        {canEditProject && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => handleRemoveTracker(b)}
-                            disabled={togglingTracker}
-                          >
-                            Remove
-                          </Button>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -550,6 +624,36 @@ export default function ProjectSettings() {
                       </Button>
                     </div>
                   )}
+
+                {canEditProject &&
+                  (() => {
+                    const jiraConnected = trackerConnections.some(
+                      (c) => c.provider === 'jira-cloud',
+                    );
+                    return jiraConnected ? (
+                      <div className="flex justify-end pt-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={openJiraProjectPicker}
+                          disabled={togglingTracker}
+                        >
+                          Add Jira project
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex justify-end pt-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={handleConnectJira}
+                          disabled={connectingJira}
+                        >
+                          {connectingJira ? 'Connecting…' : 'Connect Jira Cloud'}
+                        </Button>
+                      </div>
+                    );
+                  })()}
               </CardContent>
             </Card>
 
@@ -758,6 +862,68 @@ export default function ProjectSettings() {
           </>
         )}
       </div>
+
+      {/* Jira Project Picker */}
+      <Dialog open={showJiraProjectPicker} onOpenChange={setShowJiraProjectPicker}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Add Jira project</DialogTitle>
+            <DialogDescription>
+              Pick the Jira project to bind to this collaborative project. The "Start a sprint
+              from a Jira issue" panel will list issues from this project.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-4 max-h-72 overflow-y-auto">
+            {jiraProjectsLoading ? (
+              <p className="text-sm text-muted-foreground">Loading projects…</p>
+            ) : jiraProjects.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No Jira projects accessible. Check that your Atlassian user has read access.
+              </p>
+            ) : (
+              jiraProjects.map((p) => (
+                <label
+                  key={p.key}
+                  className={cn(
+                    'flex items-start gap-3 p-3 rounded-md border cursor-pointer hover:bg-accent/30',
+                    chosenJiraProjectKey === p.key && 'border-primary bg-primary/5',
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="jiraProject"
+                    value={p.key}
+                    checked={chosenJiraProjectKey === p.key}
+                    onChange={() => setChosenJiraProjectKey(p.key)}
+                    className="mt-1 accent-primary"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <p className="font-medium text-sm">{p.name}</p>
+                    <p className="text-xs text-muted-foreground font-mono">{p.key}</p>
+                  </div>
+                </label>
+              ))
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setShowJiraProjectPicker(false)}
+              disabled={savingJiraBinding}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              onClick={handleAddJiraBinding}
+              disabled={savingJiraBinding || !chosenJiraProjectKey}
+            >
+              {savingJiraBinding ? 'Adding…' : 'Add'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Add Member Dialog */}
       <Dialog open={showAddMember} onOpenChange={setShowAddMember}>

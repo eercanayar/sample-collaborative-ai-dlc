@@ -72,6 +72,25 @@ aws secretsmanager put-secret-value \
   --secret-string '{"client_id":"your_github_client_id","client_secret":"your_github_client_secret"}'
 ```
 
+#### Jira Cloud OAuth (optional)
+
+If you want to start sprints from Jira issues alongside GitHub Issues, register a Jira Cloud OAuth 2.0 (3LO) app at [developer.atlassian.com/console/myapps](https://developer.atlassian.com/console/myapps).
+
+Configure the app with:
+
+- **Permissions / scopes**: `read:jira-work`, `read:jira-user`, `offline_access` (the last is required for refresh tokens).
+- **Authorization callback URL**: `https://$(terraform -chdir=terraform output -raw cloudfront_domain_name)/trackers/callback/jira-cloud`
+
+Then store the credentials in the Jira-specific Secrets Manager secret terraform created:
+
+```bash
+aws secretsmanager put-secret-value \
+  --secret-id $(terraform -chdir=terraform output -raw jira_oauth_secret_name) \
+  --secret-string '{"client_id":"your_jira_client_id","client_secret":"your_jira_client_secret"}'
+```
+
+Users connect their Atlassian account from **Project Settings → Trackers → Connect Jira Cloud**. After connecting, they pick a Jira project to bind to the collaborative project, and the project page surfaces a "Start a sprint from a Jira issue" panel alongside any GitHub Issues panel. The integration is read-only — no comments or status changes are pushed back to Jira.
+
 ### 5. Create Users
 
 Create users in the Cognito User Pool. The User Pool ID is available via `terraform output user_pool_id` from the `terraform/` directory.
